@@ -177,3 +177,7 @@ This repository carries the `gentle-shell-package` and `gentle-shell-extension` 
 <p align="center"><img src="https://raw.githubusercontent.com/fcireza/gentle-accounts/main/assets/logo.svg" alt="gentle-accounts" width="350"></p>
 
 <p align="center"><sub>By <a href="https://github.com/fcireza">@fcireza</a></sub></p>
+
+### Optional usage guard
+
+`/gentle-accounts usage guard 80` opts isolated launcher sessions into a pause at 80% of the selected provider's observed usage; `usage guard` shows the threshold and `usage guard off` disables it. The response in progress finishes, and subsequent requests pause while that observation is current. In an interactive session choose Wait or explicitly select an account for that project. The selector is also available via `usage guard choose`. No automatic account rotation, model calls, or replay of pending prompts. Missing or expired observations cannot establish usage. See [desktop isolation](docs/es/desktop-isolation.md).

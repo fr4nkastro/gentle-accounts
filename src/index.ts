@@ -1,4 +1,4 @@
-import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { PLUGIN_LABEL, type ClaudeStatusRunner } from "./account.ts";
 import { createStatusBar, type TimerHandle } from "./status-bar.ts";
 import { ProfileStore, MISSING_PROFILE_MESSAGE, SESSION_PROFILE_DELETE_MESSAGE, runStartupCommand, validateProfileName } from "./store.ts";
@@ -10,11 +10,12 @@ import { menuAvailable, runAccountsMenu, showUsageBox, type MenuFlows, type Repo
 import type { Feedback } from "./menu/view.ts";
 import { claudeLoginCommand, loginHint } from "./login.ts";
 import { renameProfile } from "./rename.ts";
-import { getShowEmail, getUsageBox, runEmailCommand, runUsageCommand, settingsPath } from "./settings.ts";
+import { getShowEmail, getUsageBox, getQuotaGuard, setQuotaGuard, runEmailCommand, runUsageCommand, settingsPath } from "./settings.ts";
 import { liveSessionHomesOn, resolveContext } from "./session-home.ts";
 import { DESKTOP_SESSION_ENV, DESKTOP_REQUIRES_SELECTION_ENV } from "./desktop-launch.ts";
 import { readSessionAccount, sessionAccountEntry, SESSION_ACCOUNT_ENTRY } from "./session-binding.ts";
 import { captureUsage, readUsage, usageGlance } from "./usage.ts";
+import { quotaGuardHit, type GuardHit } from "./usage-guard.ts";
 import { NATIVE_USAGE_UNAVAILABLE_MESSAGE, openNativeUsage } from "./usage-chain.ts";
 import { buildUsageModel, renderUsageBox } from "./usage-view.ts";
 
@@ -38,6 +39,7 @@ const USAGE = [
   "/gentle:accounts email [show|hide]      show or set whether the status bar shows the full email",
   "/gentle:accounts usage [on|off]         open the per-account usage box, or turn it on or off",
   "/gentle:accounts usage all              open the native usage, then the per-account usage box",
+  "/gentle:accounts usage guard [1-100|off|choose]  configure the opt-in usage pause or choose a session account",
 ].join("\n");
 
 const SUBCOMMANDS = ["menu", "list", "current", "create", "delete", "rename", "login", "session", "startup", "email", "usage"];
@@ -60,7 +62,7 @@ function displayDir(store: ProfileStore, name: string): string {
 }
 
 export interface SwitchFlowOptions {
-  ctx: ExtensionCommandContext;
+  ctx: ExtensionContext;
   store: ProfileStore;
   liveAuthPath: string;
   target: string;
@@ -167,9 +169,58 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     switchTo: (c, st, live, target, report) => switchFlow({ ctx: c, store: st, liveAuthPath: live, target, report, refreshStatus: () => updateStatus(c, st), shared: !context().session, persistAccount }),
   });
 
+  let lastGuardAlert = "";
+  let lastHumanInput = false;
+  let pickerOpen = false;
+  // Never offer a shared RPC switch, or a subagent dialog. The guard itself applies to private launcher homes.
+  const guardThreshold = () => context().session ? getQuotaGuard(settingsPath(context().sharedDir)) : null;
+  const guardHit = (ctx: ExtensionContext | undefined) => {
+    const threshold = guardThreshold();
+    if (threshold === null || !ctx?.model?.provider) return;
+    const s = store();
+    const profile = s.current();
+    if (!profile) return;
+    const hit = quotaGuardHit(readUsage(s, profile), ctx.model.provider, threshold, Date.now());
+    return hit ? { profile, hit } : undefined;
+  };
+  const guardText = (profile: string, hit: GuardHit) => t("guardPaused", {
+    name: profile, provider: hit.provider, percent: Math.round(hit.window.usedPercent), threshold: hit.threshold,
+    window: hit.window.label, reset: hit.window.resetAt === null ? t("guardResetUnknown") : new Date(hit.window.resetAt).toLocaleString(interfaceLanguage()),
+  });
+  function alertGuard(ctx: ExtensionContext | undefined, always = false): boolean {
+    const blocked = guardHit(ctx);
+    if (!blocked) { lastGuardAlert = ""; return false; }
+    const { profile, hit } = blocked;
+    const key = JSON.stringify([profile, hit.provider, hit.threshold, hit.window.label, hit.window.resetAt]);
+    if (ctx && (always || key !== lastGuardAlert)) ctx.ui.notify(guardText(profile, hit), "warning");
+    lastGuardAlert = key;
+    return true;
+  }
+  async function chooseAccount(ctx: ExtensionContext): Promise<void> {
+    if (!context().session || process.env[SUBAGENT_ENV]) { ctx.ui.notify(t("isolationRequired"), "warning"); return; }
+    if (!ctx.isIdle() || pickerOpen) { ctx.ui.notify(t("waitTurn"), "warning"); return; }
+    if (!ctx.hasUI) { ctx.ui.notify(t("guardChooseCommand"), "info"); return; }
+    const s = store();
+    const original = s.current();
+    // Alphabetical account names only: don't rank, recommend or automatically rotate based on quota.
+    const names = s.list().filter((name) => name !== original).sort();
+    const wait = t("guardWait");
+    if (!names.length) { ctx.ui.notify(t("guardNoOther"), "info"); return; }
+    pickerOpen = true;
+    try {
+      const selected = await ctx.ui.select(t("guardChoose"), [wait, ...names]);
+      if (!selected || !names.includes(selected) || s.current() !== original || store().currentPath !== s.currentPath || !context().session) return;
+      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target: selected, report: (m, type = "info") => ctx.ui.notify(m, type), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount });
+      if (s.current() === selected) lastGuardAlert = "";
+    } catch { ctx.ui.notify(t("guardPickerFailed"), "warning"); }
+    finally { pickerOpen = false; }
+  }
+
   pi.on("session_start", async (event, ctx) => {
     const { store: s, session } = context();
     selectionRequired = false;
+    lastGuardAlert = "";
+    lastHumanInput = false;
     const reason = (event as { reason?: string } | undefined)?.reason;
     if (process.env[DESKTOP_SESSION_ENV] && !session && (ctx.mode === "rpc" || process.env[SUBAGENT_ENV])) {
       selectionRequired = true;
@@ -236,24 +287,37 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     await updateStatus(ctx, s);
   });
 
-  pi.on("input", (event, ctx) => {
-    if (!selectionRequired) return;
+  pi.on("input", async (event, ctx) => {
     if (/^\/gentle[-:]accounts(?:\s|$)/.test(event.text)) return;
-    ctx.ui.notify(t("selectionRequired"), "warning");
+    if (selectionRequired) {
+      ctx.ui.notify(t("selectionRequired"), "warning");
+      return { action: "handled" as const };
+    }
+    lastHumanInput = event.source === "interactive" || event.source === "rpc";
+    if (event.text.startsWith("/")) return; // management/model commands remain available; provider hook still checks.
+    if (!alertGuard(ctx, true)) return;
+    if (lastHumanInput && ctx.isIdle() && !process.env[SUBAGENT_ENV]) await chooseAccount(ctx);
+    // Never forward the original message or attachments to a newly selected account automatically.
+    ctx.ui.notify(t("guardNoReplay"), "info");
     return { action: "handled" as const };
   });
   pi.on("before_agent_start", (_event, ctx) => {
     if (selectionRequired) {
       ctx.ui.notify(t("selectionRequired"), "error");
       ctx.abort();
-    }
+    } else if (alertGuard(ctx)) ctx.abort();
   });
 
-  pi.on("agent_start", (_event, ctx) => { if (selectionRequired) ctx.abort(); });
-  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired) ctx.abort(); });
+  pi.on("agent_start", (_event, ctx) => { if (selectionRequired || alertGuard(ctx)) ctx.abort(); });
+  // Stop before the next provider request, never abort in the response/header callback.
+  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired || alertGuard(ctx)) ctx.abort(); });
 
   pi.on("agent_end", async (_event, ctx) => {
     await updateStatus(ctx, store());
+    if (alertGuard(ctx) && lastHumanInput && ctx.isIdle() && ctx.hasUI && !process.env[SUBAGENT_ENV]) {
+      lastHumanInput = false;
+      await chooseAccount(ctx);
+    }
   });
 
   // Per-account usage: what each response already reported, filed under the current profile. No request is made and
@@ -262,7 +326,8 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     const e = event as { headers?: Record<string, string> } | undefined;
     if (!e?.headers) return;
     const served = (ctx as { model?: { provider?: string } } | undefined)?.model?.provider;
-    captureUsage({ store: store(), settingsFile: settingsPath(context().sharedDir), headers: e.headers, servedProvider: served, now: Date.now() });
+    const captured = captureUsage({ store: store(), settingsFile: settingsPath(context().sharedDir), headers: e.headers, servedProvider: served, now: Date.now(), captureForGuard: guardThreshold() !== null });
+    if (captured && ctx?.ui) alertGuard(ctx);
   });
 
   pi.on("session_shutdown", () => {
@@ -330,6 +395,19 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         const mode = args.trim().split(/\s+/).slice(1).join(" ");
         const file = settingsPath(context().sharedDir);
         if (mode === "all") return usageAll(ctx, s);
+        if (mode === "guard" || mode.startsWith("guard ")) {
+          const arg = mode.slice("guard".length).trim();
+          if (!arg) return notify(ctx, getQuotaGuard(file) === null ? t("guardDisabled") : t("guardEnabled", { threshold: getQuotaGuard(file)! }));
+          if (arg === "choose") return chooseAccount(ctx);
+          if (arg !== "off" && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(arg)) return notify(ctx, t("guardUsage"), "warning");
+          try {
+            setQuotaGuard(file, arg === "off" ? null : Number(arg));
+            notify(ctx, arg === "off" ? t("guardDisabled") : t("guardEnabled", { threshold: Number(arg) }));
+            if (!context().session && arg !== "off") notify(ctx, t("guardPrivateOnly"), "warning");
+            lastGuardAlert = "";
+          } catch { notify(ctx, t("guardSaveFailed"), "error"); }
+          return;
+        }
         if (mode) {
           const result = runUsageCommand(mode, file, "/gentle:accounts");
           return notify(ctx, result.message, result.type);

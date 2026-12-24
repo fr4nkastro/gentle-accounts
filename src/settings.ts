@@ -64,6 +64,19 @@ export function runEmailCommand(arg: string, path: string, usagePrefix: string):
   return { message: `Usage: ${usagePrefix} email [show|hide]`, type: "warning", changed: false };
 }
 
+/** Guard is opt-in; the value is shared configuration, not a shared account selection. */
+export function getQuotaGuard(path: string): number | null {
+  const value = readSettings(path).quotaGuardPercent;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100 ? value : null;
+}
+
+export function setQuotaGuard(path: string, threshold: number | null): void {
+  if (threshold !== null && (!Number.isInteger(threshold) || threshold < 1 || threshold > 100)) throw new Error("Invalid quota guard threshold");
+  const next: Settings = { ...readSettings(path), quotaGuardPercent: threshold };
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
+}
+
 /** The per-account usage box is on by default: only a literal `false` disables it. */
 export function getUsageBox(path: string): boolean {
   return readSettings(path).usageBox !== false;

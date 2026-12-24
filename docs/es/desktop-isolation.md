@@ -20,3 +20,9 @@ No reemplaces el binario original ni la configuración de sesiones abiertas. Apl
 - Precaución: sesiones simultáneas con la misma cuenta OAuth pueden todavía competir por refresh tokens, especialmente en Windows (límite preexistente). No confundir aislamiento de perfiles distintos con coordinación de renovación de una misma cuenta.
 
 Pruebas: `npm test` y, con Gentle Shell real instalado, `node scripts/verify-desktop-rpc.mjs` usa perfiles ficticios temporales sin inferencia.
+
+## Pausa por consumo observado
+
+La pausa es opcional y comienza desactivada. Configúrala con `/gentle-accounts usage guard 80` (1–100), consulta el ajuste con `usage guard` y desactívala con `usage guard off`. El umbral se guarda por instalación, pero se aplica a la cuenta y proveedor de cada sesión aislada. Solo usa las cabeceras que el proveedor ya reportó; no consulta cuotas en vivo. Si no hay observación válida no inventa datos. Un reinicio conocido vencido deja de bloquear; sin reinicio, la observación solo cuenta durante 15 minutos.
+
+Cuando se alcanza el umbral se avisa sin cortar la respuesta en curso. Antes de la siguiente solicitud se pausa. En una sesión interactiva, el selector permite esperar o elegir explícitamente otra cuenta; la lista no se ordena por cuotas. Nunca cambia cuentas por sí solo ni reenvía mensajes o adjuntos pendientes. También puedes abrir el selector con `/gentle-accounts usage guard choose`. Usa una cuenta autorizada para ese proyecto; elige esperar para respetar los límites de uso. Los procesos sin interfaz se pausan sin mostrar un selector. No altera el perfil global ni controla cuota real del proveedor.

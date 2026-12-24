@@ -136,15 +136,17 @@ export interface CaptureOptions {
   /** The provider that served the response (the headers only name a format, e.g. Claude Code's bridge speaks Anthropic's). */
   servedProvider?: string;
   now: number;
+  /** The opt-in guard may retain observed usage even when its cosmetic display is disabled. */
+  captureForGuard?: boolean;
 }
 
 /**
  * Files what a provider response reported under the current profile. Does nothing while the box is disabled, without a
  * current profile or without usage headers; never throws, so a response is never affected. Returns whether it saved.
  */
-export function captureUsage({ store, settingsFile, headers, servedProvider, now }: CaptureOptions): boolean {
+export function captureUsage({ store, settingsFile, headers, servedProvider, now, captureForGuard = false }: CaptureOptions): boolean {
   try {
-    if (!getUsageBox(settingsFile)) return false;
+    if (!captureForGuard && !getUsageBox(settingsFile)) return false;
     const parsed = parseUsageHeaders(headers, now);
     if (!parsed) return false;
     const profile = store.current();
