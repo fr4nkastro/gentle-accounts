@@ -125,7 +125,7 @@ test("an empty or cancelled name creates nothing", async () => {
 test("choosing an account opens its modal: use here, default, delete and back (no use row for the active one)", async () => {
   const r = await run(["extra", undefined, "work (active)", undefined, undefined]);
   assert.equal(r.asked.select[1], 'Account "extra"');
-  assert.deepEqual(r.asked.options[1], ["Use in this session · changes every open tab", "Make it the default account", "Delete account…", "Back"]);
+  assert.deepEqual(r.asked.options[1], ["Account switching requires isolated launcher", "Make it the default account", "Delete account…", "Back"]);
   assert.equal(r.asked.select[3], 'Account "work" · active');
   assert.deepEqual(r.asked.options[3], ["Make it the default account", "Delete account…", "Back"]);
 });
@@ -141,9 +141,16 @@ test("an answer that is not one of an account's actions closes the whole menu", 
   assert.deepEqual(r.switched, []);
 });
 
-test("Use in this session switches the account with the command's flow", async () => {
-  const r = await run(["extra", "Use in this session · changes every open tab", undefined]);
+test("shared RPC menu refuses to switch; isolated sessions may switch", async () => {
+  const r = await run(["extra", "Use in this session", undefined], { session: true });
   assert.deepEqual(r.switched, ["extra"]);
+});
+
+test("a shared RPC account action reports a warning without calling switchTo", async () => {
+  const r = await run(["extra", "Account switching requires isolated launcher", undefined]);
+  assert.deepEqual(r.switched, []);
+  assert.match(r.notes.at(-1) ?? "", /Account switching is disabled/);
+  assert.equal(r.store.current(), "work");
 });
 
 test("inside a launcher session the use row has no shared note, and while the agent answers the title says to wait", async () => {
@@ -216,7 +223,7 @@ test("in the desktop app set to Spanish the list, the account modal and the usag
     assert.equal(r.asked.select[0], "Cuentas (activo: work)");
     assert.deepEqual(r.asked.options[0], ["extra", "work (activo) · Anthropic 5h 62% · Codex 5h 12%", "＋ Crear cuenta…", "Ver el uso de las cuentas"]);
     assert.equal(r.asked.select[1], 'Cuenta "extra"');
-    assert.deepEqual(r.asked.options[1], ["Usar en esta sesión · afecta a todas las pestañas", "Hacer la cuenta por defecto", "Eliminar cuenta…", "Volver"]);
+    assert.deepEqual(r.asked.options[1], ["El cambio requiere launcher aislado", "Hacer la cuenta por defecto", "Eliminar cuenta…", "Volver"]);
     assert.equal(r.notes[0], 'Perfil de sesión fijado en "extra". Las sesiones nuevas empiezan en él.');
     assert.equal(r.asked.select[3], "Uso de las cuentas");
     assert.deepEqual(r.asked.options[3].slice(0, -1).map(columns), [

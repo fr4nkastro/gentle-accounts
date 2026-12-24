@@ -80,9 +80,11 @@ Todos los mensajes y el resto de los subcomandos del launcher están en [Comando
 
 ## En la app de escritorio de Gentle Shell
 
+Para separar cuentas por pestaña, configura el [launcher opcional de GPUI](docs/es/desktop-isolation.md). El cambio de cuenta en tabs RPC compartidas ahora se rechaza para no alterar otras sesiones.
+
 La app de escritorio (gentle-shell-gpui) inicia cada pestaña como un host RPC, que no puede dibujar el menú de terminal, así que la misma extensión abre modales de diálogo allí. La app bloquea los comandos `gentle:` que Gentle Shell no declara compatibles con RPC (los marca como `SOON`), por eso escriba el alias `/gentle-accounts`:
 
-- `/gentle-accounts` lista las cuentas. Elija una para usarla en esta sesión, hacerla la de por defecto o eliminarla; `＋ Create account…` agrega una.
+- `/gentle-accounts` lista las cuentas. Elija una para usarla en esta sesión privada (con el launcher opcional), hacerla la de por defecto o eliminarla; `＋ Create account…` agrega una.
 - `Show account usage` (o `/gentle-accounts usage`) abre un modal de uso: por cada cuenta y proveedor, una barra, el porcentaje usado y cuándo se reinicia cada ventana.
 - Los textos siguen el idioma de la app, inglés o español. Renombrar, el correo y los logins quedan en los subcomandos.
 - Una pestaña carga la extensión una sola vez, al abrirse: después de instalar o actualizar, abra una pestaña de agente nueva.

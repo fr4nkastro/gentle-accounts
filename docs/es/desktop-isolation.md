@@ -1,0 +1,22 @@
+# Aislamiento de cuentas en GPUI
+
+El plugin tiene un ejecutable opcional `gentle-accounts-gpui`. No sustituye a Gentle Shell: delega en la instalación de `gentle-shell` visible en el PATH de cada host. Las consultas de versión y los comandos de gestión son transparentes; cada arranque `--mode rpc` obtiene una home de agente privada del launcher existente.
+
+## Configuración (opt-in)
+
+Configura la variable `GENTLE_SHELL_BIN` del host que inicia los agentes con la ruta absoluta del launcher `gentle-accounts-gpui` (en Windows, su shim .cmd). El servidor de sesiones GPUI de cada host debe recibir esa variable al arrancar. En WSL con un servidor local de WSL, configúrala dentro de la distribución, no en el Windows anfitrión. No es un proxy de credenciales. El binario de Gentle Shell original debe permanecer en el PATH. Si el plugin se instala dentro de la home de Gentle Shell, el shim npm está normalmente en el directorio npm de esa home, no necesariamente en el PATH global.
+
+No reemplaces el binario original ni la configuración de sesiones abiertas. Aplica la nueva configuración a nuevas sesiones tras terminar el trabajo activo. Si tu versión de GPUI no permite seleccionar el launcher de ese host, requiere una integración del host; no simules aislamiento con un perfil global.
+
+## Comportamiento
+
+- Cada tab nueva comienza en la cuenta de sesión predeterminada o, si no hay una, la cuenta global existente. Este arranque no cambia el perfil global.
+- `/gentle-accounts` → **Use in this session** cambia únicamente el perfil de esa sesión privada, escribe su identificador en una entrada personalizada del historial y refresca el registro de modelos.
+- La ruta de almacenamiento de los chats permanece estable; cuando GPUI reabre el archivo de sesión, se selecciona la cuenta guardada antes de iniciar el proceso. Los perfiles de modelos del Shell siguen siendo independientes.
+- Para un chat antiguo sin cuenta guardada, selecciona explícitamente una cuenta con el menú (incluso si ya se muestra como activa) antes de enviar solicitudes.
+- Fuera del launcher, la interfaz RPC bloquea el cambio de cuenta global para no alterar otras pestañas. Los comandos del menú y el CLI de terminal siguen pudiendo gestionar perfiles.
+- No se incluyen tokens en las entradas del historial, ni se cambian automáticamente cuentas/planes por cuota. Las claves API globales conservan la semántica existente del plugin.
+- Los subagentes deben heredar la home privada, no usar las credenciales de la home compartida.
+- Precaución: sesiones simultáneas con la misma cuenta OAuth pueden todavía competir por refresh tokens, especialmente en Windows (límite preexistente). No confundir aislamiento de perfiles distintos con coordinación de renovación de una misma cuenta.
+
+Pruebas: `npm test` y, con Gentle Shell real instalado, `node scripts/verify-desktop-rpc.mjs` usa perfiles ficticios temporales sin inferencia.

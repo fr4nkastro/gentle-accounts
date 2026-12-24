@@ -256,7 +256,7 @@ La app de escritorio de Gentle Shell no tiene el menú de terminal, así que la 
 ```
 
 1. El primer modal lista las cuentas con `(active)`, `default` y lo que cada una usó, por ejemplo `Anthropic 5h 62%`. `＋ Create account…` pide un nombre y la crea.
-2. Elija una cuenta para abrir su modal: `Use in this session` cambia a ella (el modal avisa que cambia todas las pestañas abiertas, salvo que la pestaña corra en una sesión del launcher), `Make it the default account` fija el perfil con el que empiezan las sesiones nuevas y `Delete account…` pide confirmar.
+2. Elija una cuenta para abrir su modal: `Use in this session` cambia a ella solo en una sesión privada del launcher; en una pestaña RPC compartida el cambio se rechaza, `Make it the default account` fija el perfil con el que empiezan las sesiones nuevas y `Delete account…` pide confirmar.
 3. `Show account usage` abre el modal de uso: por cada cuenta y proveedor, una barra, el porcentaje usado y cuándo se reinicia cada ventana.
 
 Renombrar, el ajuste del correo y los logins quedan en los subcomandos: `/gentle-accounts rename <old> <new>`, `/gentle-accounts email show` y `/gentle-accounts login claude`.

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Launcher: `gentle-accounts <name> [gentle-shell args...]`.
 // Runs the TypeScript sources through Node's built-in type stripping (Node >= 22.18).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -11,13 +12,18 @@ if (major < 22 || (major === 22 && minor < 18)) {
   process.exit(1);
 }
 
-const { ProfileStore } = await import("../src/store.ts");
-const { runCli } = await import("../src/cli.ts");
+// npm packages contain compiled CLI modules (Node does not strip TS under node_modules).
+// A source checkout can still use Node's built-in type stripping.
+const compiled = existsSync(new URL("../dist/cli.js", import.meta.url));
+const load = (name) => import(compiled ? "../dist/" + name + ".js" : "../src/" + name + ".ts");
+const { ProfileStore } = await load("store");
+const { runCli, windowsShellArgs } = await load("cli");
+const { runDesktopCli, parseReportedHome, DESKTOP_ENTRY_ENV } = await load("desktop-launch");
 
 // Same resolution as gentle-shell: GENTLE_SHELL_HOME, else ~/.gentle-shell/agent.
 const agentDir = process.env.PI_CODING_AGENT_DIR || process.env.GENTLE_SHELL_HOME || join(homedir(), ".gentle-shell", "agent");
 
-const code = await runCli(process.argv.slice(2), {
+const deps = {
   store: new ProfileStore(agentDir),
   liveAuthPath: join(agentDir, "auth.json"),
   env: process.env,
@@ -58,5 +64,16 @@ const code = await runCli(process.argv.slice(2), {
         settle(status ?? (signal ? 128 + (signals[signal] ?? 0) : 1));
       });
     }),
-});
+};
+const argv = process.argv.slice(2);
+const code = process.env[DESKTOP_ENTRY_ENV] === "1"
+  ? await runDesktopCli(argv, { ...deps, probeHome: (flags) => {
+      const env = { ...process.env, GENTLE_SHELL_NO_AUTO_SETUP: "1" };
+      delete env[DESKTOP_ENTRY_ENV];
+      const args = [...flags, "--version"];
+      const result = spawnSync("gentle-shell", process.platform === "win32" ? windowsShellArgs(args) : args, { env, shell: process.platform === "win32", encoding: "utf8", timeout: 15000, windowsHide: true, maxBuffer: 65536 });
+      if (result.error || result.status !== 0) throw new Error("gentle-accounts-gpui: Gentle Shell home probe failed");
+      return parseReportedHome(result.stdout);
+    } })
+  : await runCli(argv, deps);
 process.exit(code);

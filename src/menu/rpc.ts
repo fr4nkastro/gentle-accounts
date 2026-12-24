@@ -17,6 +17,7 @@ export interface RpcMenuDeps {
   refreshStatus: (ctx: ExtensionCommandContext, store: ProfileStore) => Promise<void>;
   /** The clock the usage ages and resets are measured from (default: now); tests only. */
   now?: () => number;
+  requiresSelection?: () => boolean;
 }
 
 type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -76,7 +77,7 @@ export async function runRpcMenu(ctx: ExtensionCommandContext, deps: RpcMenuDeps
     const isDefault = store.startup() === name;
     const actions: { id: "use" | "default" | "delete" | "back"; label: string }[] = [
       // Without a launcher session a switch moves the account every open tab shares; say so before it happens.
-      ...(name === current ? [] : [{ id: "use" as const, label: t(session === null ? "useSessionShared" : "useSession") }]),
+      ...(name === current && !deps.requiresSelection?.() ? [] : [{ id: "use" as const, label: t(session === null ? "useSessionShared" : "useSession") }]),
       { id: "default", label: t(isDefault ? "clearDefault" : "setDefault") },
       { id: "delete", label: t("deleteAccount") },
       { id: "back", label: t("optBack") },
@@ -87,7 +88,10 @@ export async function runRpcMenu(ctx: ExtensionCommandContext, deps: RpcMenuDeps
     if (picked === undefined) return "back";
     const action = actions.find((a) => a.label === picked);
     if (!action) return "exit";
-    if (action.id === "use") await deps.flows.switchTo(ctx, store, liveAuthPath, name, report);
+    if (action.id === "use") {
+      if (session === null) report(t("isolationRequired"), "warning");
+      else await deps.flows.switchTo(ctx, store, liveAuthPath, name, report);
+    }
     else if (action.id === "default") {
       const result = runStartupCommand(store, isDefault ? "last" : name);
       report(result.message, result.ok ? "info" : "error");

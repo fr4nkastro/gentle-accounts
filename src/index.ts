@@ -11,7 +11,9 @@ import type { Feedback } from "./menu/view.ts";
 import { claudeLoginCommand, loginHint } from "./login.ts";
 import { renameProfile } from "./rename.ts";
 import { getShowEmail, getUsageBox, runEmailCommand, runUsageCommand, settingsPath } from "./settings.ts";
-import { resolveContext } from "./session-home.ts";
+import { liveSessionHomesOn, resolveContext } from "./session-home.ts";
+import { DESKTOP_SESSION_ENV, DESKTOP_REQUIRES_SELECTION_ENV } from "./desktop-launch.ts";
+import { readSessionAccount, sessionAccountEntry, SESSION_ACCOUNT_ENTRY } from "./session-binding.ts";
 import { captureUsage, readUsage, usageGlance } from "./usage.ts";
 import { NATIVE_USAGE_UNAVAILABLE_MESSAGE, openNativeUsage } from "./usage-chain.ts";
 import { buildUsageModel, renderUsageBox } from "./usage-view.ts";
@@ -66,23 +68,26 @@ export interface SwitchFlowOptions {
   refreshStatus: () => Promise<void>;
   /** True outside a launcher session home: the switch moves the shared profile, so it reaches every other open session. */
   shared?: boolean;
+  persistAccount?: (profile: string) => void;
 }
 
 /**
  * The one safe switch of `/gentle:accounts <name>` and the menu: name and existence checks, the idle rule,
  * an atomic readability check, the default-profile guard, the switch, the model registry and status refresh.
  */
-export async function switchFlow({ ctx, store: s, liveAuthPath, target, report, refreshStatus, shared }: SwitchFlowOptions): Promise<void> {
+export async function switchFlow({ ctx, store: s, liveAuthPath, target, report, refreshStatus, shared, persistAccount }: SwitchFlowOptions): Promise<void> {
   const language = interfaceLanguage(); // once per flow: every text of one switch is in the same language
   const invalid = validateProfileName(target);
   if (invalid) return report(invalid, "error");
   if (!s.exists(target)) return report(MISSING_PROFILE_MESSAGE(target), "error");
   if (!ctx.isIdle()) return report(t("waitTurn", {}, language), "warning");
+  if (shared && ctx.mode === "rpc") return report(t("isolationRequired", {}, language), "warning");
   try {
     assertProfileReadable(s, target); // atomic: nothing is created if the target is corrupt
     // Never drop a live login that no profile holds yet (same rule as the launcher).
     ensureDefaultProfile({ store: s, liveAuthPath, env: process.env });
     const result = switchProfile({ store: s, liveAuthPath, env: process.env, to: target });
+    persistAccount?.(target);
     if (result.status === "noop") return report(t("alreadyOn", { name: target }, language));
     await ctx.modelRegistry.refresh();
     report(`${t("switched", { name: target, dir: displayDir(s, target) }, language)}${shared ? `. ${t("sharedSwitch", {}, language)}` : ""}`);
@@ -110,6 +115,7 @@ export async function deleteFlow(ctx: ExtensionCommandContext, s: ProfileStore, 
   if (!s.exists(name)) return { message: MISSING_PROFILE_MESSAGE(name), type: "error" };
   if (s.current() === name) return { message: t("deleteActive", { name }), type: "error" };
   if (s.startup() === name) return { message: SESSION_PROFILE_DELETE_MESSAGE(name), type: "error" };
+  if (liveSessionHomesOn(name, s.agentDir).length) return { message: t("renameInUse", { name }), type: "error" };
   if (!ctx.hasUI) return { message: t("deleteNeedsUi"), type: "error" };
   const ok = await ctx.ui.confirm(t("deleteTitle"), t("deleteConfirm", { name }));
   if (!ok) return { message: t("deleteCancelled"), type: "info" };
@@ -147,14 +153,30 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     isDesktopHost() && getUsageBox(settingsPath(context().sharedDir)) ? usageGlance(readUsage(s, profile)) || undefined : undefined;
   const statusBar = createStatusBar({ store, showEmail, usage: statusUsage, runClaudeStatus: deps.runClaudeStatus, startTimer, stopTimer });
   const updateStatus = statusBar.update;
+  let selectionRequired = false;
+  const desktopPrivate = () => Boolean(process.env[DESKTOP_SESSION_ENV]) && Boolean(context().session) && !process.env[SUBAGENT_ENV];
+  const persistAccount = (profile: string) => {
+    if (!desktopPrivate()) return;
+    selectionRequired = true; // persistence failure must not permit a wrong-account request after restart
+    pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionAccountEntry(profile));
+    selectionRequired = false;
+  };
   /** The flows both menus share: the command's own, the switch knowing whether it moves the profile every session shares. */
   const menuFlows = (): MenuFlows => ({
     ...COMMAND_FLOWS,
-    switchTo: (c, st, live, target, report) => switchFlow({ ctx: c, store: st, liveAuthPath: live, target, report, refreshStatus: () => updateStatus(c, st), shared: !context().session }),
+    switchTo: (c, st, live, target, report) => switchFlow({ ctx: c, store: st, liveAuthPath: live, target, report, refreshStatus: () => updateStatus(c, st), shared: !context().session, persistAccount }),
   });
 
   pi.on("session_start", async (event, ctx) => {
     const { store: s, session } = context();
+    selectionRequired = false;
+    const reason = (event as { reason?: string } | undefined)?.reason;
+    if (process.env[DESKTOP_SESSION_ENV] && !session && (ctx.mode === "rpc" || process.env[SUBAGENT_ENV])) {
+      selectionRequired = true;
+      ctx.ui.notify(t("isolationRequired"), "error");
+      ctx.shutdown();
+      return;
+    }
     try {
       if (ensureDefaultProfile({ store: s, liveAuthPath: liveAuthPath(), env: process.env }) === null) {
         applyCurrentProfileEnv(s, process.env);
@@ -165,17 +187,19 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         ctx.ui.notify(`Each profile now keeps its own logins: the credentials file is linked to profile "${s.current()}".`, "info");
       }
     } catch (error) {
-      // A corrupt auth.json must not break session start; the user still gets a clear message.
-      ctx.ui.notify(`${PLUGIN_LABEL}: ${(error as Error).message}`, "error");
+      // Never let a private desktop session fall through with unverified auth.
+      if (process.env[DESKTOP_SESSION_ENV] && session) {
+        selectionRequired = true;
+        ctx.ui.notify(t("restoreFailed"), "error");
+      } else ctx.ui.notify(`${PLUGIN_LABEL}: ${(error as Error).message}`, "error");
       return;
     }
     try {
       // An explicit `gentle-accounts <name>` launch already switched: it wins over the startup profile.
       // Only the process start applies it: /new, /resume, /fork and /reload keep a profile the user switched to by hand.
-      const reason = (event as { reason?: string } | undefined)?.reason;
       // A session home (S30) never applies it: the launcher already chose the profile of that session.
       // A gentle-pi subagent is a fresh process too, but it must keep the profile its parent switched to: it inherited that env.
-      if (!session && !process.env[LAUNCH_PROFILE_ENV] && !process.env[SUBAGENT_ENV] && (reason === undefined || reason === "startup")) {
+      if (!session && ctx.mode !== "rpc" && !process.env[LAUNCH_PROFILE_ENV] && !process.env[SUBAGENT_ENV] && (reason === undefined || reason === "startup")) {
         // The env of the last used profile is already applied; a switch replaces it (set or delete).
         const started = applyStartupProfile({ store: s, liveAuthPath: liveAuthPath(), env: process.env });
         if (started.status === "switched") ctx.ui.notify(`Started on profile "${started.to}" (session profile).`, "info");
@@ -187,9 +211,46 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
       // A corrupt startup profile leaves everything as it was; the session keeps the last used one.
       ctx.ui.notify(`${PLUGIN_LABEL}: ${(error as Error).message}`, "error");
     }
+    if (desktopPrivate()) {
+      try {
+        const saved = readSessionAccount(ctx.sessionManager.getEntries());
+        const current = s.current();
+        if (saved) {
+          if (!s.exists(saved)) throw new Error("missing account");
+          if (saved !== current) {
+            assertProfileReadable(s, saved);
+            switchProfile({ store: s, liveAuthPath: liveAuthPath(), env: process.env, to: saved });
+            await ctx.modelRegistry.refresh();
+          }
+        } else if ((process.env[DESKTOP_REQUIRES_SELECTION_ENV] && reason !== "new") || reason === "resume" || reason === "fork") {
+          selectionRequired = true;
+          ctx.ui.notify(t("selectionRequired"), "warning");
+        } else if (current) persistAccount(current);
+        else throw new Error("missing account");
+      } catch {
+        selectionRequired = true;
+        ctx.ui.notify(t("restoreFailed"), "error");
+      }
+    }
     statusBar.start();
     await updateStatus(ctx, s);
   });
+
+  pi.on("input", (event, ctx) => {
+    if (!selectionRequired) return;
+    if (/^\/gentle[-:]accounts(?:\s|$)/.test(event.text)) return;
+    ctx.ui.notify(t("selectionRequired"), "warning");
+    return { action: "handled" as const };
+  });
+  pi.on("before_agent_start", (_event, ctx) => {
+    if (selectionRequired) {
+      ctx.ui.notify(t("selectionRequired"), "error");
+      ctx.abort();
+    }
+  });
+
+  pi.on("agent_start", (_event, ctx) => { if (selectionRequired) ctx.abort(); });
+  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired) ctx.abort(); });
 
   pi.on("agent_end", async (_event, ctx) => {
     await updateStatus(ctx, store());
@@ -293,7 +354,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
       }
 
       if ((!sub || sub === "menu") && rpcMenuAvailable(ctx)) {
-        return runRpcMenu(ctx, { context, flows: menuFlows(), refreshStatus: (c, st) => updateStatus(c, st) });
+        return runRpcMenu(ctx, { context, flows: menuFlows(), refreshStatus: (c, st) => updateStatus(c, st), requiresSelection: () => selectionRequired });
       }
 
       let target = sub;
@@ -306,7 +367,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         if (!picked) return;
         target = picked.replace(/ \(active\)$/, "");
       }
-      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target, report: (m, t) => notify(ctx, m, t), refreshStatus: () => updateStatus(ctx, s), shared: !context().session });
+      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target, report: (m, t) => notify(ctx, m, t), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount });
     },
   } satisfies Parameters<ExtensionAPI["registerCommand"]>[1];
   // The desktop app (RPC) blocks extension commands that carry the `gentle:` prefix and that Gentle Shell does not declare, so the same command also lives under a plain name.

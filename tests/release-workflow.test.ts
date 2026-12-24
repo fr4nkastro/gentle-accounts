@@ -51,7 +51,9 @@ test("S21: no run: script interpolates github.event", () => {
 test("S19: the package and its launcher are named gentle-accounts", () => {
   const p = JSON.parse(readFileSync("package.json", "utf8"));
   assert.equal(p.name, "gentle-accounts");
-  assert.deepEqual(p.bin, { "gentle-accounts": "./bin/gentle-accounts.mjs" });
+  assert.deepEqual(p.bin, { "gentle-accounts": "./bin/gentle-accounts.mjs", "gentle-accounts-gpui": "./bin/gentle-accounts-gpui.mjs" });
+  assert.ok(p.files.includes("dist"));
+  assert.equal(p.scripts.prepack, "npm run build:cli");
 });
 
 test("package.json links point at the gentle-accounts repository", () => {

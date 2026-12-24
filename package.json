@@ -20,10 +20,12 @@
     "node": ">=22.18"
   },
   "bin": {
-    "gentle-accounts": "./bin/gentle-accounts.mjs"
+    "gentle-accounts": "./bin/gentle-accounts.mjs",
+    "gentle-accounts-gpui": "./bin/gentle-accounts-gpui.mjs"
   },
   "files": [
     "src",
+    "dist",
     "bin",
     "README.md",
     "README.en.md",
@@ -37,7 +39,9 @@
   "scripts": {
     "test": "node --import ./tests/helpers/english.mjs --import tsx --test --test-timeout=120000 \"tests/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "assets": "node scripts/render-assets.ts"
+    "assets": "node scripts/render-assets.ts",
+    "build:cli": "tsc -p tsconfig.cli.json",
+    "prepack": "npm run build:cli"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.1"

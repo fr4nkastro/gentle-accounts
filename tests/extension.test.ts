@@ -14,18 +14,22 @@ import { createHash } from "node:crypto";
 import { claudeLoginCommand } from "../src/login.ts";
 import { recordUsage } from "../src/usage.ts";
 import { inDesktop } from "./helpers/desktop.ts";
+import { DESKTOP_SESSION_ENV, DESKTOP_REQUIRES_SELECTION_ENV } from "../src/desktop-launch.ts";
+import { SESSION_ACCOUNT_ENTRY, sessionAccountEntry } from "../src/session-binding.ts";
 
 type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 
 function fakePi() {
   const commands = new Map<string, { handler: Handler; getArgumentCompletions?: (p: string) => unknown }>();
   const events = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const persisted: unknown[] = [];
   const pi = {
+    appendEntry: (customType: string, data: unknown) => persisted.push({ type: "custom", customType, data }),
     registerCommand: (name: string, options: { handler: Handler; getArgumentCompletions?: (p: string) => unknown }) =>
       commands.set(name, options),
     on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => events.set(event, handler),
   } as unknown as ExtensionAPI;
-  return { pi, commands, events };
+  return { pi, commands, events, persisted };
 }
 
 function fakeCtx(overrides: { hasUI?: boolean; idle?: boolean; select?: string; confirm?: boolean } = {}) {
@@ -69,10 +73,10 @@ function setup(deps: Parameters<typeof gentleProfiles>[1] = {}) {
   process.env.USERPROFILE = agentDir;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   delete process.env.CLAUDE_CONFIG_DIR;
-  const { pi, commands, events } = fakePi();
+  const { pi, commands, events, persisted } = fakePi();
   gentleProfiles(pi, { runClaudeStatus: missingClaude, setInterval: () => ({ unref() {} }), clearInterval: () => {}, ...deps });
   const profile = commands.get("gentle:accounts")!;
-  return { agentDir, store: new ProfileStore(agentDir), profile, events, liveAuthPath: join(agentDir, "auth.json") };
+  return { agentDir, store: new ProfileStore(agentDir), profile, events, persisted, liveAuthPath: join(agentDir, "auth.json") };
 }
 
 const PROMPT = process.platform === "win32" ? "PS> " : "$ ";
@@ -1114,4 +1118,56 @@ test("/gentle-accounts usage opens the usage modal in the desktop app instead of
   (text.ctx as unknown as { mode: string }).mode = "json";
   await profile.handler("usage", text.ctx);
   assert.match(text.notes[0].message, /Account Usage/);
+});
+
+test("desktop private session restores its own saved account and persists explicit changes", async () => {
+  const prior = process.env[DESKTOP_SESSION_ENV];
+  process.env[DESKTOP_SESSION_ENV] = "1";
+  try {
+    const { store, profile, events, home, persisted, unchanged } = sessionSetup("work");
+    const c = fakeCtx();
+    Object.assign(c.ctx, { mode: "rpc", sessionManager: { getEntries: () => [{ type: "custom", customType: SESSION_ACCOUNT_ENTRY, data: sessionAccountEntry("personal") }] } });
+    await events.get("session_start")!({ reason: "startup" }, c.ctx);
+    assert.equal(readFileSync(join(home, SESSION_CURRENT), "utf8"), "personal\n");
+    assert.equal(store.current(), "personal");
+    await profile.handler("work", c.ctx);
+    assert.equal(readFileSync(join(home, SESSION_CURRENT), "utf8"), "work\n");
+    assert.deepEqual(persisted, [{ type: "custom", customType: SESSION_ACCOUNT_ENTRY, data: sessionAccountEntry("work") }]);
+    assert.equal(store.current(), "personal");
+    if (process.platform === "win32") unchanged();
+  } finally { if (prior === undefined) delete process.env[DESKTOP_SESSION_ENV]; else process.env[DESKTOP_SESSION_ENV] = prior; }
+});
+
+test("a legacy desktop session blocks input until its current account is explicitly confirmed", async () => {
+  const prior = process.env[DESKTOP_SESSION_ENV];
+  const priorSelection = process.env[DESKTOP_REQUIRES_SELECTION_ENV];
+  process.env[DESKTOP_SESSION_ENV] = "1";
+  process.env[DESKTOP_REQUIRES_SELECTION_ENV] = "1";
+  try {
+    const { profile, events, persisted } = sessionSetup("work");
+    const c = fakeCtx();
+    Object.assign(c.ctx, { mode: "rpc", sessionManager: { getEntries: () => [] } });
+    await events.get("session_start")!({ reason: "startup" }, c.ctx);
+    assert.deepEqual(await events.get("input")!({ text: "hello" }, c.ctx), { action: "handled" });
+    assert.equal(persisted.length, 0);
+    await profile.handler("work", c.ctx);
+    assert.deepEqual(persisted, [{ type: "custom", customType: SESSION_ACCOUNT_ENTRY, data: sessionAccountEntry("work") }]);
+    assert.equal(await events.get("input")!({ text: "hello" }, c.ctx), undefined);
+  } finally {
+    if (prior === undefined) delete process.env[DESKTOP_SESSION_ENV]; else process.env[DESKTOP_SESSION_ENV] = prior;
+    if (priorSelection === undefined) delete process.env[DESKTOP_REQUIRES_SELECTION_ENV]; else process.env[DESKTOP_REQUIRES_SELECTION_ENV] = priorSelection;
+  }
+});
+
+test("RPC without the isolated launcher never switches the global credentials", async () => {
+  const { store, profile, liveAuthPath } = setup();
+  store.create("work"); store.create("personal"); store.setCurrent("work");
+  writeAuthFile(liveAuthPath, { openai: { type: "oauth", access: "fake", refresh: "fake", expires: 1 } });
+  const before = readFileSync(liveAuthPath, "utf8");
+  const c = fakeCtx();
+  Object.assign(c.ctx, { mode: "rpc" });
+  await profile.handler("personal", c.ctx);
+  assert.equal(store.current(), "work");
+  assert.equal(readFileSync(liveAuthPath, "utf8"), before);
+  assert.match(c.notes.at(-1)!.message, /disabled in a shared RPC session/);
 });
