@@ -20,3 +20,9 @@ Do not replace the original binary or alter running sessions. Apply the configur
 - Simultaneous sessions using the same OAuth account may still contend for rotating refresh tokens, particularly on Windows (an existing limitation). Cross-profile isolation is not same-account refresh coordination.
 
 Tests: `npm test`; optionally run `node scripts/verify-desktop-rpc.mjs` with a real Gentle Shell install, using temporary fake accounts and no inference.
+
+## Observed usage pause
+
+The optional pause is off by default. Configure it with `/gentle-accounts usage guard 80` (1–100), inspect it via `usage guard`, or disable it with `usage guard off`. The threshold is saved per installation, but applied to each isolated session's account and provider. It reads only usage headers already reported by the provider; it is not live polling. With no valid observation, it does not invent numbers. A known expired reset stops blocking; with no reset, an observation is only counted for 15 minutes.
+
+Crossing the threshold alerts without aborting the response in progress. Before the next request the session pauses. In interactive sessions the picker offers Wait or explicit account selection; the list is not sorted by quota. It never switches on its own or resends pending messages or attachments. Open the picker with `/gentle-accounts usage guard choose`. Select an account authorized for the project; wait to respect service limits. Headless processes pause without a picker. It does not change the global profile or enforce the provider's actual quota.

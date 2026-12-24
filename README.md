@@ -179,3 +179,7 @@ Este repositorio lleva los topics `gentle-shell-package` y `gentle-shell-extensi
 <p align="center"><img src="https://raw.githubusercontent.com/fcireza/gentle-accounts/main/assets/logo.svg" alt="gentle-accounts" width="350"></p>
 
 <p align="center"><sub>By <a href="https://github.com/fcireza">@fcireza</a></sub></p>
+
+### Pausa de uso opcional
+
+`/gentle-accounts usage guard 80` activa en sesiones aisladas una pausa al 80 % del consumo observado del proveedor seleccionado; `usage guard` muestra el umbral y `usage guard off` lo desactiva. La respuesta en curso termina y las solicitudes siguientes se pausan mientras la observación siga vigente. En una sesión interactiva puedes esperar o elegir explícitamente una cuenta para ese proyecto. El selector también se abre con `usage guard choose`. No hay rotación automática, llamadas al modelo ni reenvío de mensajes pendientes. Sin observaciones válidas no se puede determinar el consumo. Consulta [aislamiento en escritorio](docs/es/desktop-isolation.md).
