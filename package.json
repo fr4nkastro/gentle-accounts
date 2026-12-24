@@ -1,6 +1,6 @@
 {
   "name": "gentle-accounts",
-  "version": "0.7.0",
+  "version": "0.12.1-frankcastro.session.1",
   "description": "Switch between your Claude, Codex and Anthropic accounts in Gentle Shell and pi without logging in again. Work/personal profiles, one command or a menu.",
   "keywords": [
     "pi-package",
