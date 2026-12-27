@@ -48,7 +48,7 @@ export const MISSING_PROFILE_MESSAGE = (name: string): string => t("missingProfi
 export const SESSION_PROFILE_DELETE_MESSAGE = (name: string): string => t("sessionProfileDelete", { name });
 
 /** Subcommands of `/gentle:accounts` and the CLI: a profile with one of these names could never be switched to by name. */
-export const RESERVED_NAMES: readonly string[] = ["menu", "list", "current", "create", "delete", "login", "rename", "session", "startup", "email", "usage", "help"];
+export const RESERVED_NAMES: readonly string[] = ["menu", "list", "current", "create", "delete", "login", "rename", "session", "startup", "email", "usage", "help", "bundle"];
 
 export const RESERVED_NAME_MESSAGE = (name: string): string => t("reservedName", { name });
 

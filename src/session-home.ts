@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { ProfileStore, writeFileAtomic } from "./store.ts";
 import { isAuthLinked, pointAuthAt } from "./auth-link.ts";
+import { prepareBundle, finishBundle, validateBundleSnapshot, type ProviderBundle, type BundleSnapshot } from "./provider-bundle.ts";
 import { coveredProviders, pickFreshest, readAuthFile, transferCovered, withGlobalEntries, writeAuthFile, type AuthData } from "./auth-sync.ts";
 
 export { pickFreshest };
@@ -23,6 +24,7 @@ export interface SessionMarker {
   createdAt: string;
   /** pid of the gentle-shell started by the launcher, once spawned. */
   childPid?: number;
+  bundle?: BundleSnapshot;
 }
 
 /** Parent of every session home: `<os.tmpdir()>/gentle-accounts-<uid>` on POSIX, `<os.tmpdir()>/gentle-accounts` on Windows. */
@@ -124,6 +126,7 @@ export function assertSharedSettingsReadable(sharedAgentDir: string): void {
 export interface BuildOptions {
   sharedAgentDir: string;
   profile: string;
+  bundle?: ProviderBundle;
   baseDir?: string;
   platform?: NodeJS.Platform;
   fs?: SessionFs;
@@ -147,7 +150,8 @@ export function buildSessionHome(options: BuildOptions): { home: string; marker:
   const profileAuthPath = store.authPath(options.profile);
   // POSIX: the home links to the profile file. A profile without its file yet (the first-run `default`) has
   // nothing to link to, and Windows keeps the copy model.
-  const useLink = platform !== "win32" && store.exists(options.profile);
+  const bundle = options.bundle ? prepareBundle(store, options.bundle) : undefined;
+  const useLink = !bundle && platform !== "win32" && store.exists(options.profile);
   const globalEntriesOf = (): AuthData | null => {
     const own = readAuthFile(profileAuthPath);
     const merged = withGlobalEntries(readAuthFile(sharedAuthPath), own);
@@ -155,7 +159,7 @@ export function buildSessionHome(options: BuildOptions): { home: string; marker:
   };
   // Only a gate (non-null: the profile file needs the global entries of the shared live file); the value written is the second read.
   const needsGlobalEntries = useLink ? globalEntriesOf() : null;
-  const copyAuth = useLink ? null : sessionAuth(store, sharedAuthPath, options.profile);
+  const copyAuth = useLink ? null : bundle?.auth ?? sessionAuth(store, sharedAuthPath, options.profile);
   const settingsPath = join(shared, "settings.json");
   // pi resolves relative package paths against the agent dir as it was given (before realpath):
   // through a symlinked path (macOS /tmp -> /private/tmp) the canonical dir would point elsewhere.
@@ -199,6 +203,7 @@ export function buildSessionHome(options: BuildOptions): { home: string; marker:
       profile: options.profile,
       pid: options.pid ?? process.pid,
       createdAt: new Date().toISOString(),
+      ...(bundle ? { bundle: bundle.snapshot } : {}),
     };
     fs.writeFileSync(join(home, SESSION_MARKER), `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600 });
     return { home, marker };
@@ -240,6 +245,7 @@ export function readSessionMarker(dir: string): SessionMarker | null {
     const data = JSON.parse(nodeFs.readFileSync(join(dir, SESSION_MARKER), "utf8")) as Partial<SessionMarker> | null;
     if (!data || typeof data !== "object" || Array.isArray(data)) return null;
     if (data.version !== 1 || typeof data.sharedAgentDir !== "string" || typeof data.profile !== "string" || typeof data.pid !== "number") return null;
+    if (data.bundle !== undefined) validateBundleSnapshot(data.bundle);
     return data as SessionMarker;
   } catch {
     return null;
@@ -276,8 +282,15 @@ export function finishSessionHome(
 ): boolean {
   const stderr = options.stderr ?? ((line: string) => console.error(line));
   const store = new ProfileStore(options.sharedAgentDir);
-  const profile = readSessionCurrent(home) ?? readSessionMarker(home)?.profile ?? null;
+  const marker = readSessionMarker(home);
+  const profile = readSessionCurrent(home) ?? marker?.profile ?? null;
   try {
+    if (marker?.bundle) {
+      finishBundle(store, marker.bundle, readAuthFile(join(home, "auth.json")));
+      removeSessionHome(home, options);
+      return true;
+    }
+    if (!marker && nodeFs.existsSync(join(home, SESSION_MARKER))) throw new Error("Unreadable session marker");
     if (!profile) throw new Error("the session has no current profile");
     store.assertExists(profile);
     // A linked home already wrote through to the profile file: nothing to copy back.
@@ -402,7 +415,7 @@ export function liveSessionHomesOn(
     const marker = readSessionMarker(home);
     if (!marker || marker.sharedAgentDir !== shared) continue;
     if (!isAlive(marker.pid) && !(typeof marker.childPid === "number" && isAlive(marker.childPid))) continue;
-    if ((readSessionCurrent(home) ?? marker.profile) === profile) homes.push(home);
+    if ((readSessionCurrent(home) ?? marker.profile) === profile || marker.bundle?.bundle.openai === profile || marker.bundle?.bundle.anthropic === profile) homes.push(home);
   }
   return homes;
 }

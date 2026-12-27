@@ -138,18 +138,19 @@ export interface CaptureOptions {
   now: number;
   /** The opt-in guard may retain observed usage even when its cosmetic display is disabled. */
   captureForGuard?: boolean;
+  profile?: string;
 }
 
 /**
  * Files what a provider response reported under the current profile. Does nothing while the box is disabled, without a
  * current profile or without usage headers; never throws, so a response is never affected. Returns whether it saved.
  */
-export function captureUsage({ store, settingsFile, headers, servedProvider, now, captureForGuard = false }: CaptureOptions): boolean {
+export function captureUsage({ store, settingsFile, headers, servedProvider, now, captureForGuard = false, profile: boundProfile }: CaptureOptions): boolean {
   try {
     if (!captureForGuard && !getUsageBox(settingsFile)) return false;
     const parsed = parseUsageHeaders(headers, now);
     if (!parsed) return false;
-    const profile = store.current();
+    const profile = boundProfile ?? store.current();
     if (!profile || !store.exists(profile)) return false;
     recordUsage(store, profile, servedProvider ? { ...parsed, provider: servedProvider } : parsed);
     return true;

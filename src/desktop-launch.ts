@@ -4,7 +4,8 @@ import { runCli, windowsShellArgs, type CliDeps } from "./cli.ts";
 import { isAbsolute, join, resolve } from "node:path";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { readSessionAccount, SESSION_ACCOUNT_ENTRY } from "./session-binding.ts";
+import { readSessionBinding, SESSION_ACCOUNT_ENTRY, type SessionBinding } from "./session-binding.ts";
+import { readBundle, sameBundle } from "./provider-bundle.ts";
 
 export const DESKTOP_SESSION_ENV = "GENTLE_ACCOUNTS_DESKTOP_SESSION";
 export const DESKTOP_REQUIRES_SELECTION_ENV = "GENTLE_ACCOUNTS_DESKTOP_REQUIRES_SELECTION";
@@ -67,15 +68,15 @@ export function resumeFile(args: readonly string[]): string | undefined {
 }
 
 /** Read only account-selection entries, never forward conversations or credentials. */
-export async function readAccountFromSessionFile(path: string): Promise<string | undefined> {
+export async function readBindingFromSessionFile(path: string): Promise<SessionBinding | undefined> {
   const stream = createReadStream(path, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  let account: string | undefined;
+  let account: SessionBinding | undefined;
   try {
     for await (const line of lines) {
       if (!line.includes(SESSION_ACCOUNT_ENTRY)) continue;
       const candidate = JSON.parse(line) as unknown;
-      const entry = readSessionAccount([candidate]);
+      const entry = readSessionBinding([candidate]);
       if (entry !== undefined) account = entry;
     }
     return account;
@@ -85,7 +86,13 @@ export async function readAccountFromSessionFile(path: string): Promise<string |
   }
 }
 
-/** Use Pi's stable shared workspace directory, not a path inside the temporary private auth home. */
+export async function readAccountFromSessionFile(path: string): Promise<string | undefined> {
+  const binding = await readBindingFromSessionFile(path);
+  if (binding?.version === 2) throw new Error("Provider bundle requires the bundle-aware launcher");
+  return binding?.profile;
+}
+
+/** Use Pi\'s stable shared workspace directory, not a path inside the temporary private auth home. */
 export function sharedSessionDir(shared: string, cwd: string): string {
   // Matches Pi's getDefaultSessionDirPath (session-manager.ts); keep this in sync with supported hosts.
   const safePath = "--" + resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--";
@@ -137,7 +144,11 @@ export async function runDesktopCli(argv: string[], deps: DesktopLaunchDeps): Pr
     // Only initialize the first default, as the ordinary plugin does. Never change a configured current.
     ensureDefaultProfile({ store, liveAuthPath, env: { ...env } });
     const resume = resumeFile(forwarded);
-    const saved = resume ? await (deps.readAccount ?? readAccountFromSessionFile)(resume) : undefined;
+    const binding = resume && !deps.readAccount ? await readBindingFromSessionFile(resume) : undefined;
+    const bundle = binding?.version === 2 ? readBundle(store, binding.bundle.name) : undefined;
+    if (bundle && binding?.version === 2 && !sameBundle(bundle, binding.bundle)) throw new Error("Saved provider bundle no longer matches its definition");
+    const saved = bundle?.openai ?? (binding?.version === 1 ? binding.profile : resume && deps.readAccount ? await deps.readAccount(resume) : undefined);
+    if (bundle && !store.exists(bundle.openai)) throw new Error("Saved provider bundle source missing");
     const bound = saved !== undefined && store.exists(saved);
     const selected = bound ? saved : store.startup() ?? store.current();
     if (!selected || !store.exists(selected)) throw new Error("gentle-accounts-gpui: the selected default account does not exist");
@@ -148,7 +159,7 @@ export async function runDesktopCli(argv: string[], deps: DesktopLaunchDeps): Pr
     }
     env[DESKTOP_SESSION_ENV] = "1";
     if (resume && !bound) env[DESKTOP_REQUIRES_SELECTION_ENV] = "1";
-    return await runCli([selected, ...forwarded], { ...deps, store, liveAuthPath, env });
+    return await runCli([selected, ...forwarded], { ...deps, store, liveAuthPath, env, bundle });
   } catch (error) {
     // Keep stdout clean: it is the GPUI JSONL transport.
     deps.stderr((error as Error).message);

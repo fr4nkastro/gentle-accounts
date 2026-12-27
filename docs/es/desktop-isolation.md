@@ -26,3 +26,17 @@ Pruebas: `npm test` y, con Gentle Shell real instalado, `node scripts/verify-des
 La pausa es opcional y comienza desactivada. Configúrala con `/gentle-accounts usage guard 80` (1–100), consulta el ajuste con `usage guard` y desactívala con `usage guard off`. El umbral se guarda por instalación, pero se aplica a la cuenta y proveedor de cada sesión aislada. Solo usa las cabeceras que el proveedor ya reportó; no consulta cuotas en vivo. Si no hay observación válida no inventa datos. Un reinicio conocido vencido deja de bloquear; sin reinicio, la observación solo cuenta durante 15 minutos.
 
 Cuando se alcanza el umbral se avisa sin cortar la respuesta en curso. Antes de la siguiente solicitud se pausa. En una sesión interactiva, el selector permite esperar o elegir explícitamente otra cuenta; la lista no se ordena por cuotas. Nunca cambia cuentas por sí solo ni reenvía mensajes o adjuntos pendientes. También puedes abrir el selector con `/gentle-accounts usage guard choose`. Usa una cuenta autorizada para ese proyecto; elige esperar para respetar los límites de uso. Los procesos sin interfaz se pausan sin mostrar un selector. No altera el perfil global ni controla cuota real del proveedor.
+
+## Perfiles de proveedores (experimental)
+
+Los bundles combinan dos perfiles OAuth ya registrados, **sin cambiar la cuenta global**. Ejemplo con nombres ficticios:
+
+```
+/gentle-accounts bundle create trabajo trabajo-gpt trabajo-claude
+/gentle-accounts bundle list
+/gentle-accounts bundle use trabajo
+```
+
+También podés abrir `/gentle-accounts bundle` y seleccionar una combinación. Al elegirla, queda guardada la referencia en la conversación y se bloquean nuevas solicitudes hasta cerrar y reabrir **esa conversación** mediante el launcher GPUI. Así los workers que ya existían no cambian de identidad a mitad de ejecución. `bundle clear <cuenta>` vuelve a una cuenta normal después de reabrir. Se admiten OpenAI (`openai` o `openai-codex`) y Anthropic nativo; no Claude Bridge, API keys ni otros proveedores en este modo. Los perfiles de modelos de Gentle Shell siguen siendo independientes: elegí los roles de orquestador, worker y verificador en el perfil de modelos de la sesión. Un modelo de otro proveedor no se habilita automáticamente.
+
+La copia privada del OAuth se construye explícitamente sólo para los dos proveedores. El uso observado se atribuye a la cuenta que sirve cada solicitud. No hay rotación automática ni reenvío al alcanzar límites, y el guard sigue aplicándose. Los cambios de login se hacen en los perfiles individuales. Evitá usar la misma cuenta OAuth simultáneamente en otros procesos si puede renovar el token: una actualización concurrente no se sobrescribe y conserva el home privado para recuperación. Si la definición o cuenta falta, el launcher rechaza la reapertura en vez de elegir otra. No se guarda ningún token en la conversación ni en la definición. Probá primero con cuentas ficticias; no fusionar hasta validar Windows y Kali.

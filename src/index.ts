@@ -13,7 +13,8 @@ import { renameProfile } from "./rename.ts";
 import { getShowEmail, getUsageBox, getQuotaGuard, setQuotaGuard, runEmailCommand, runUsageCommand, settingsPath } from "./settings.ts";
 import { liveSessionHomesOn, resolveContext } from "./session-home.ts";
 import { DESKTOP_SESSION_ENV, DESKTOP_REQUIRES_SELECTION_ENV } from "./desktop-launch.ts";
-import { readSessionAccount, sessionAccountEntry, SESSION_ACCOUNT_ENTRY } from "./session-binding.ts";
+import { readSessionAccount, readSessionBinding, sessionAccountEntry, sessionBundleEntry, SESSION_ACCOUNT_ENTRY } from "./session-binding.ts";
+import { bundleSource, createBundle, listBundles, prepareBundle, readBundle, sameBundle } from "./provider-bundle.ts";
 import { captureUsage, readUsage, usageGlance } from "./usage.ts";
 import { quotaGuardHit, type GuardHit } from "./usage-guard.ts";
 import { NATIVE_USAGE_UNAVAILABLE_MESSAGE, openNativeUsage } from "./usage-chain.ts";
@@ -40,9 +41,11 @@ const USAGE = [
   "/gentle:accounts usage [on|off]         open the per-account usage box, or turn it on or off",
   "/gentle:accounts usage all              open the native usage, then the per-account usage box",
   "/gentle:accounts usage guard [1-100|off|choose]  configure the opt-in usage pause or choose a session account",
+  "/gentle:accounts bundle create <name> <openai-profile> <anthropic-profile>",
+  "/gentle:accounts bundle [list|use <name>|clear <account>]  select for this conversation; reopen to activate",
 ].join("\n");
 
-const SUBCOMMANDS = ["menu", "list", "current", "create", "delete", "rename", "login", "session", "startup", "email", "usage"];
+const SUBCOMMANDS = ["menu", "list", "current", "create", "delete", "rename", "login", "session", "startup", "email", "usage", "bundle"];
 
 function notify(ctx: ExtensionCommandContext, message: string, type: "info" | "warning" | "error" = "info"): void {
   ctx.ui.notify(message, type);
@@ -154,7 +157,12 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
   const statusUsage = (s: ProfileStore, profile: string): string | undefined =>
     isDesktopHost() && getUsageBox(settingsPath(context().sharedDir)) ? usageGlance(readUsage(s, profile)) || undefined : undefined;
   const statusBar = createStatusBar({ store, showEmail, usage: statusUsage, runClaudeStatus: deps.runClaudeStatus, startTimer, stopTimer });
-  const updateStatus = statusBar.update;
+  const activeBundle = () => context().session?.bundle;
+  const updateStatus: typeof statusBar.update = async (ctx, s) => {
+    const b = activeBundle()?.bundle;
+    if (b) { ctx.ui?.setStatus?.("gentle-accounts", "gentle-accounts: " + b.name + " · OpenAI=" + b.openai + " · Anthropic=" + b.anthropic); return; }
+    await statusBar.update(ctx, s);
+  };
   let selectionRequired = false;
   const desktopPrivate = () => Boolean(process.env[DESKTOP_SESSION_ENV]) && Boolean(context().session) && !process.env[SUBAGENT_ENV];
   const persistAccount = (profile: string) => {
@@ -178,7 +186,8 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     const threshold = guardThreshold();
     if (threshold === null || !ctx?.model?.provider) return;
     const s = store();
-    const profile = s.current();
+    const b = activeBundle()?.bundle;
+    const profile = b ? bundleSource(b, ctx.model.provider) : s.current();
     if (!profile) return;
     const hit = quotaGuardHit(readUsage(s, profile), ctx.model.provider, threshold, Date.now());
     return hit ? { profile, hit } : undefined;
@@ -197,6 +206,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     return true;
   }
   async function chooseAccount(ctx: ExtensionContext): Promise<void> {
+    if (activeBundle()) { ctx.ui.notify("Provider bundle is paused; wait for the provider limit to reset.", "warning"); return; }
     if (!context().session || process.env[SUBAGENT_ENV]) { ctx.ui.notify(t("isolationRequired"), "warning"); return; }
     if (!ctx.isIdle() || pickerOpen) { ctx.ui.notify(t("waitTurn"), "warning"); return; }
     if (!ctx.hasUI) { ctx.ui.notify(t("guardChooseCommand"), "info"); return; }
@@ -226,6 +236,18 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
       selectionRequired = true;
       ctx.ui.notify(t("isolationRequired"), "error");
       ctx.shutdown();
+      return;
+    }
+    if (session?.bundle) {
+      try {
+        const b = session.bundle.bundle;
+        if (!process.env[SUBAGENT_ENV]) {
+          const saved = readSessionBinding(ctx.sessionManager.getEntries());
+          if (!saved && (reason === "new" || reason === "startup" || reason === undefined)) pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
+          else if (saved?.version !== 2 || !sameBundle(saved.bundle, b)) throw new Error("Mismatched bundle binding");
+        }
+        await updateStatus(ctx, s);
+      } catch { selectionRequired = true; ctx.ui.notify("Provider bundle could not be restored; reopen with an explicit binding.", "error"); }
       return;
     }
     try {
@@ -289,6 +311,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
 
   pi.on("input", async (event, ctx) => {
     if (/^\/gentle[-:]accounts(?:\s|$)/.test(event.text)) return;
+    if (activeBundle() && /^\/(?:login|logout)(?:\s|$)/.test(event.text)) { ctx.ui.notify("Manage logins in the individual account profile, outside a bundle.", "warning"); return { action: "handled" as const }; }
     if (selectionRequired) {
       ctx.ui.notify(t("selectionRequired"), "warning");
       return { action: "handled" as const };
@@ -301,16 +324,23 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     ctx.ui.notify(t("guardNoReplay"), "info");
     return { action: "handled" as const };
   });
+  const invalidBundleProvider = (ctx: ExtensionContext) => {
+    const b = activeBundle();
+    if (!b) return false;
+    if (ctx.model?.provider && Object.hasOwn(b.initial, ctx.model.provider)) return false;
+    ctx.ui.notify("Provider not bound to this session bundle: " + (ctx.model?.provider ?? "unknown"), "error");
+    return true;
+  };
   pi.on("before_agent_start", (_event, ctx) => {
     if (selectionRequired) {
       ctx.ui.notify(t("selectionRequired"), "error");
       ctx.abort();
-    } else if (alertGuard(ctx)) ctx.abort();
+    } else if (invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort();
   });
 
-  pi.on("agent_start", (_event, ctx) => { if (selectionRequired || alertGuard(ctx)) ctx.abort(); });
+  pi.on("agent_start", (_event, ctx) => { if (selectionRequired || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
   // Stop before the next provider request, never abort in the response/header callback.
-  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired || alertGuard(ctx)) ctx.abort(); });
+  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
 
   pi.on("agent_end", async (_event, ctx) => {
     await updateStatus(ctx, store());
@@ -326,7 +356,10 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     const e = event as { headers?: Record<string, string> } | undefined;
     if (!e?.headers) return;
     const served = (ctx as { model?: { provider?: string } } | undefined)?.model?.provider;
-    const captured = captureUsage({ store: store(), settingsFile: settingsPath(context().sharedDir), headers: e.headers, servedProvider: served, now: Date.now(), captureForGuard: guardThreshold() !== null });
+    const b = activeBundle();
+    const profile = b ? bundleSource(b.bundle, served) : undefined;
+    if (b && (!profile || !served || !Object.hasOwn(b.initial, served))) return;
+    const captured = captureUsage({ store: store(), settingsFile: settingsPath(context().sharedDir), headers: e.headers, servedProvider: served, now: Date.now(), captureForGuard: guardThreshold() !== null, profile });
     if (captured && ctx?.ui) alertGuard(ctx);
   });
 
@@ -344,6 +377,46 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
       const s = store();
       const [sub = "", arg = "", arg2 = "", ...extra] = args.trim().split(/\s+/);
 
+      if (sub === "bundle") {
+        try {
+          if (arg === "create" && arg2 && extra.length === 2) {
+            const [openai, anthropic] = extra;
+            const b = createBundle(s, { name: arg2, openai, anthropic });
+            return notify(ctx, "Created provider bundle " + b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic);
+          }
+          if (!arg || arg === "list") {
+            const names = listBundles(s);
+            if (!arg && ctx.hasUI && names.length && desktopPrivate() && ctx.isIdle()) {
+              const picked = await ctx.ui.select("Select provider bundle (reopen conversation to activate)", names.map(b => b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic));
+              if (!picked) return;
+              const b = names.find(b => picked === b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic);
+              if (!b) return;
+              prepareBundle(s, b);
+              selectionRequired = true;
+              pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
+              return notify(ctx, "Bundle saved. Close and reopen this conversation before sending another request.");
+            }
+            return notify(ctx, names.map(b => b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic).join("\n") || "No bundles. " + USAGE);
+          }
+          if ((arg === "use" || arg === "clear") && arg2 && !extra.length) {
+            if (!desktopPrivate() || !ctx.isIdle()) return notify(ctx, "Bundle selection requires an idle, isolated desktop conversation.", "warning");
+            if (arg === "use") {
+              const b = readBundle(s, arg2); prepareBundle(s, b);
+              selectionRequired = true; pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
+            } else {
+              assertProfileReadable(s, arg2);
+              selectionRequired = true; pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionAccountEntry(arg2));
+            }
+            return notify(ctx, "Binding saved. Close and reopen this conversation before sending another request.");
+          }
+          return notify(ctx, USAGE, "warning");
+        } catch (error) { return notify(ctx, (error as Error).message, "error"); }
+      }
+      if (activeBundle() && sub === "current") {
+        const b = activeBundle()!.bundle;
+        return notify(ctx, "Bundle " + b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic);
+      }
+      if (activeBundle() && !["list", "usage", "help", "--help"].includes(sub)) return notify(ctx, "Use bundle clear <account> and reopen to manage individual accounts.", "warning");
       if (sub === "list") {
         const current = s.current();
         const names = s.list();

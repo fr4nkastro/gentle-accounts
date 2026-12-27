@@ -5,6 +5,7 @@ import { runEmailCommand, runUsageCommand } from "./settings.ts";
 import { assertSharedSettingsReadable, buildSessionHome, ensureBaseDir, finishSessionHome, recordSessionChildPid, sessionBaseDir, sweepSessionHomes } from "./session-home.ts";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
+import { type ProviderBundle, createBundle, listBundles } from "./provider-bundle.ts";
 
 /** Pins the profile of a launch without a `<name>` (e.g. an agent command in herdr): each pane keeps its own account. */
 export const PROFILE_ENV = "GENTLE_ACCOUNTS_PROFILE";
@@ -23,6 +24,8 @@ export const USAGE = [
   "  gentle-accounts session [<name>|last]           show, set or clear the profile new sessions start on (alias: startup)",
   "  gentle-accounts email [show|hide]               show or set whether the status bar shows the full email",
   "  gentle-accounts usage [on|off]                  show or set the per-account usage box of the accounts overlay",
+  "  gentle-accounts bundle create <name> <openai-profile> <anthropic-profile>",
+  "  gentle-accounts bundle list                     display provider bundles",
   "  gentle-accounts --help                          show this help",
 ].join("\n");
 
@@ -46,6 +49,7 @@ export interface CliDeps {
   spawn: (call: SpawnCall) => number | Promise<number>;
   /** Parent of the session homes (S30); defaults to `<os.tmpdir()>/gentle-accounts`. */
   sessionBaseDir?: string;
+  bundle?: ProviderBundle;
   /** Liveness check used by the sweeper; defaults to a signal-0 probe. */
   isAlive?: (pid: number) => boolean;
   /** Registers a best-effort synchronous cleanup for an abrupt process exit (the real launcher uses process "exit"). */
@@ -86,6 +90,13 @@ export function runCli(argv: string[], deps: CliDeps): number | Promise<number> 
   if (first === "--help" || first === "-h" || first === "help") {
     stdout(USAGE);
     return 0;
+  }
+  if (first === "bundle") {
+    try {
+      if (second === "list" && !rest.length) { for (const b of listBundles(store)) stdout(b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic); return 0; }
+      if (second === "create" && rest.length === 3) { const [name, openai, anthropic] = rest; createBundle(store, { name, openai, anthropic }); stdout("Created provider bundle " + name); return 0; }
+      stderr(USAGE); return 1;
+    } catch (error) { stderr((error as Error).message); return 1; }
   }
   if (first === "list") {
     const names = store.list();
@@ -187,7 +198,7 @@ async function launchSession(name: string, userArgs: string[], baseDir: string, 
   let sharedAgentDir: string;
   try {
     sweepSessionHomes(baseDir, deps.isAlive, stderr, { sharedAgentDir: store.agentDir });
-    home = buildSessionHome({ sharedAgentDir: store.agentDir, profile: name, baseDir }).home;
+    home = buildSessionHome({ sharedAgentDir: store.agentDir, profile: name, bundle: deps.bundle, baseDir }).home;
     sharedAgentDir = realpathSync(store.agentDir);
   } catch (error) {
     stderr((error as Error).message);
@@ -206,7 +217,8 @@ async function launchSession(name: string, userArgs: string[], baseDir: string, 
   delete env.PI_CODING_AGENT_DIR;
   delete env.GENTLE_SHELL_HOME;
   // The Claude dir always resolves through the canonical shared path (macOS keychain key).
-  applyClaudeConfigEnv(env, new ProfileStore(sharedAgentDir).claudeConfigEnv(name));
+  applyClaudeConfigEnv(env, new ProfileStore(sharedAgentDir).claudeConfigEnv(deps.bundle?.anthropic ?? name));
+  if (deps.bundle) for (const key of ["OPENAI_API_KEY", "OPENAI_CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODEX_API_KEY"]) delete env[key];
   env.GENTLE_SHELL_NO_AUTO_SETUP = "1";
   env[LAUNCH_PROFILE_ENV] = name; // the extension then skips the startup profile for this session
   let code: number;
