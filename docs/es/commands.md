@@ -33,6 +33,10 @@ Dentro de la app de escritorio Gentle Shell, los modales del menú y los mensaje
 
 El menú del escritorio es a propósito más corto que el de terminal: lista, crea y elimina cuentas, hace una la de por defecto o la usa en esta sesión, y muestra el uso. Renombrar, el ajuste del correo, adoptar un login detectado e iniciar sesión siguen en los subcomandos (`rename`, `email`, `login`) y en el menú de terminal; iniciar sesión en esta terminal y usar un perfil solo para un chat reinician el proceso, y en la app de escritorio el proceso es de la app, así que para eso usa `gentle-accounts <profile>` en una terminal.
 
+### `/gentle-accounts-expect`
+
+Verificación local opcional para una conversación aislada de escritorio: `/gentle-accounts-expect set <provider> <account>`, luego seleccione la cuenta y ejecute `/gentle-accounts-expect verify`. Para bundles y recuperación, consulte [Session account guard](../en/session-guard.md). No demuestra identidad remota ni entrega del mensaje.
+
 ### `/gentle:accounts menu`
 
 Abre el menú de cuentas, un panel superpuesto al estilo del panel `/gentle:profiles` de Gentle Shell. Es un panel de cerca del 60% de la columna del chat, centrado en ella: cuando Gentle Shell muestra su barra lateral el panel queda a su lado y no en toda la terminal, con el título `Gentle Accounts` centrado en el borde superior y las pistas de teclas abajo; en terminales angostas pasa a un diseño compacto. Sin la TUI interactiva usa el selector `Switch profile`.

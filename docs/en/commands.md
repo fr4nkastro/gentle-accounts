@@ -33,6 +33,10 @@ Inside the Gentle Shell desktop app the menu modals and the messages of the crea
 
 The desktop menu is deliberately narrower than the terminal menu: it lists, creates and deletes accounts, makes one the default or uses it in this session, and shows the usage. Renaming, the email setting, adopting a detected login and logging in stay in the subcommands (`rename`, `email`, `login`) and in the terminal menu; logging in from this terminal and using a profile for one chat only restart the process, and in the desktop app the process belongs to the app, so use `gentle-accounts <profile>` in a terminal for those.
 
+### `/gentle-accounts-expect`
+
+Opt-in local account verification for an isolated desktop conversation: `/gentle-accounts-expect set <provider> <account>`, then select the account and run `/gentle-accounts-expect verify`. For bundles and recovery, see [Session account guard](../en/session-guard.md). This does not establish remote identity or prompt delivery.
+
 ### `/gentle:accounts menu`
 
 Opens the accounts menu, an overlay in the style of Gentle Shell's `/gentle:profiles` panel. It is a panel of about 60% of the chat column, centered in it: when Gentle Shell shows its sidebar the panel stays beside it instead of the full terminal, with the title `Gentle Accounts` centered in the top border and the key hints at the bottom; on narrow terminals it switches to a compact layout. Without the interactive TUI it falls back to the `Switch profile` picker.

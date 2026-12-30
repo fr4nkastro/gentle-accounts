@@ -90,7 +90,7 @@ test("registers /gentle:accounts and a session_start hook", () => {
 test("S19: registers gentle:accounts and its desktop alias gentle-accounts, and no profile command", () => {
   const { pi, commands } = fakePi();
   gentleProfiles(pi, { runClaudeStatus: missingClaude, setInterval: () => ({ unref() {} }), clearInterval: () => {} });
-  assert.deepEqual([...commands.keys()], ["gentle:accounts", "gentle-accounts"]);
+  assert.deepEqual([...commands.keys()], ["gentle-accounts-expect", "gentle:accounts", "gentle-accounts"]);
   assert.equal(commands.has("profile"), false);
 });
 

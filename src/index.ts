@@ -19,6 +19,8 @@ import { captureUsage, readUsage, usageGlance } from "./usage.ts";
 import { quotaGuardHit, type GuardHit } from "./usage-guard.ts";
 import { NATIVE_USAGE_UNAVAILABLE_MESSAGE, openNativeUsage } from "./usage-chain.ts";
 import { buildUsageModel, renderUsageBox } from "./usage-view.ts";
+import { randomUUID } from "node:crypto";
+import { EXPECT_ENTRY, EXPECT_MARKER, expectation, guardSnapshot } from "./session-guard.ts";
 
 /** Same command without the `gentle:` prefix, reachable from the Gentle Shell desktop app. */
 export const ACCOUNTS_ALIAS = "gentle-accounts";
@@ -55,6 +57,7 @@ const UNSET_DIR = "(unset: Claude Code default)";
 
 /** Test seams; pi calls the factory with the API only. */
 export interface ExtensionDeps {
+  agentDir?: () => string;
   runClaudeStatus?: ClaudeStatusRunner;
   setInterval?: (fn: () => void, ms: number) => TimerHandle;
   clearInterval?: (handle: TimerHandle) => void;
@@ -74,13 +77,16 @@ export interface SwitchFlowOptions {
   /** True outside a launcher session home: the switch moves the shared profile, so it reaches every other open session. */
   shared?: boolean;
   persistAccount?: (profile: string) => void;
+  invalidateGuard?: () => void;
+  applicationResult?: (status: "pending" | "switched" | "noop" | "failed") => void;
 }
 
 /**
  * The one safe switch of `/gentle:accounts <name>` and the menu: name and existence checks, the idle rule,
  * an atomic readability check, the default-profile guard, the switch, the model registry and status refresh.
  */
-export async function switchFlow({ ctx, store: s, liveAuthPath, target, report, refreshStatus, shared, persistAccount }: SwitchFlowOptions): Promise<void> {
+export async function switchFlow({ ctx, store: s, liveAuthPath, target, report, refreshStatus, shared, persistAccount, invalidateGuard, applicationResult }: SwitchFlowOptions): Promise<void> {
+  invalidateGuard?.();
   const language = interfaceLanguage(); // once per flow: every text of one switch is in the same language
   const invalid = validateProfileName(target);
   if (invalid) return report(invalid, "error");
@@ -93,11 +99,14 @@ export async function switchFlow({ ctx, store: s, liveAuthPath, target, report, 
     ensureDefaultProfile({ store: s, liveAuthPath, env: process.env });
     const result = switchProfile({ store: s, liveAuthPath, env: process.env, to: target });
     persistAccount?.(target);
-    if (result.status === "noop") return report(t("alreadyOn", { name: target }, language));
+    if (result.status === "noop") { applicationResult?.("noop"); return report(t("alreadyOn", { name: target }, language)); }
+    applicationResult?.("pending");
     await ctx.modelRegistry.refresh();
+    applicationResult?.("switched");
     report(`${t("switched", { name: target, dir: displayDir(s, target) }, language)}${shared ? `. ${t("sharedSwitch", {}, language)}` : ""}`);
     await refreshStatus();
   } catch (error) {
+    applicationResult?.("failed");
     report((error as Error).message, "error");
   }
 }
@@ -146,7 +155,7 @@ export const COMMAND_FLOWS = {
 
 export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {}): void {
   // S30: in a launcher session home the profiles stay shared while auth.json and the current profile are private.
-  const context = () => resolveContext(getAgentDir());
+  const context = () => resolveContext((deps.agentDir ?? getAgentDir)());
   const store = () => context().store;
   const liveAuthPath = () => context().liveAuthPath;
   const showEmail = () => getShowEmail(settingsPath(context().sharedDir));
@@ -164,17 +173,49 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     await statusBar.update(ctx, s);
   };
   let selectionRequired = false;
+  let guardProof: string | undefined;
+  let appliedSelection: string | undefined;
+  const applicationSnapshot = (ctx: ExtensionContext) => {
+    const local = context();
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (!desktopPrivate() || !sessionId) return undefined;
+    const marker = local.session!;
+    const bundle = marker.bundle?.bundle;
+    return JSON.stringify([sessionId, local.sharedDir, local.liveAuthPath, marker.version, marker.profile, marker.pid, marker.createdAt, marker.childPid, bundle && [bundle.name, bundle.openai, bundle.anthropic], local.store.current()]);
+  };
+  let guardEpoch = 0;
+  const invalidateSessionGuard = () => { guardProof = undefined; guardEpoch++; };
+  const guardSaveFailed = new Set<string>();
+  const protectedSessions = new Set<string>();
+  const rememberProtected = (ctx: ExtensionContext) => {
+    const entries = ctx.sessionManager?.getEntries?.();
+    if (entries?.some((e: any) => e?.type === "custom" && (e.customType === EXPECT_ENTRY || e.customType === EXPECT_MARKER))) {
+      const id = ctx.sessionManager.getSessionId();
+      if (id) protectedSessions.add(id);
+    }
+  };
   const desktopPrivate = () => Boolean(process.env[DESKTOP_SESSION_ENV]) && Boolean(context().session) && !process.env[SUBAGENT_ENV];
   const persistAccount = (profile: string) => {
+    invalidateSessionGuard();
     if (!desktopPrivate()) return;
     selectionRequired = true; // persistence failure must not permit a wrong-account request after restart
     pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionAccountEntry(profile));
     selectionRequired = false;
   };
+  const applicationResult = (ctx: ExtensionContext) => {
+    let pending: string | undefined;
+    return (status: "pending" | "switched" | "noop" | "failed") => {
+      if (status === "failed") { appliedSelection = undefined; if (desktopPrivate()) selectionRequired = true; return; }
+      const current = applicationSnapshot(ctx);
+      if (status === "pending") { pending = current; appliedSelection = undefined; return; }
+      if (status === "switched" && current && current === pending) appliedSelection = current;
+      else if (!current || current !== appliedSelection) appliedSelection = undefined;
+    };
+  };
   /** The flows both menus share: the command's own, the switch knowing whether it moves the profile every session shares. */
   const menuFlows = (): MenuFlows => ({
     ...COMMAND_FLOWS,
-    switchTo: (c, st, live, target, report) => switchFlow({ ctx: c, store: st, liveAuthPath: live, target, report, refreshStatus: () => updateStatus(c, st), shared: !context().session, persistAccount }),
+    switchTo: (c, st, live, target, report) => switchFlow({ ctx: c, store: st, liveAuthPath: live, target, report, refreshStatus: () => updateStatus(c, st), shared: !context().session, persistAccount, invalidateGuard: invalidateSessionGuard, applicationResult: applicationResult(c) }),
   });
 
   let lastGuardAlert = "";
@@ -220,7 +261,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     try {
       const selected = await ctx.ui.select(t("guardChoose"), [wait, ...names]);
       if (!selected || !names.includes(selected) || s.current() !== original || store().currentPath !== s.currentPath || !context().session) return;
-      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target: selected, report: (m, type = "info") => ctx.ui.notify(m, type), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount });
+      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target: selected, report: (m, type = "info") => ctx.ui.notify(m, type), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount, invalidateGuard: invalidateSessionGuard, applicationResult: applicationResult(ctx) });
       if (s.current() === selected) lastGuardAlert = "";
     } catch { ctx.ui.notify(t("guardPickerFailed"), "warning"); }
     finally { pickerOpen = false; }
@@ -228,7 +269,10 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
 
   pi.on("session_start", async (event, ctx) => {
     const { store: s, session } = context();
+    try { rememberProtected(ctx); } catch { /* request guard fails closed for known sessions */ }
     selectionRequired = false;
+    appliedSelection = undefined;
+    invalidateSessionGuard();
     lastGuardAlert = "";
     lastHumanInput = false;
     const reason = (event as { reason?: string } | undefined)?.reason;
@@ -243,10 +287,12 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         const b = session.bundle.bundle;
         if (!process.env[SUBAGENT_ENV]) {
           const saved = readSessionBinding(ctx.sessionManager.getEntries());
-          if (!saved && (reason === "new" || reason === "startup" || reason === undefined)) pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
+          const protectedEntries = ctx.sessionManager.getEntries().some((e: any) => e?.type === "custom" && (e.customType === EXPECT_ENTRY || e.customType === EXPECT_MARKER));
+          if (!saved && !protectedEntries && (reason === "new" || reason === "startup" || reason === undefined)) pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
           else if (saved?.version !== 2 || !sameBundle(saved.bundle, b)) throw new Error("Mismatched bundle binding");
         }
         await updateStatus(ctx, s);
+        appliedSelection = applicationSnapshot(ctx);
       } catch { selectionRequired = true; ctx.ui.notify("Provider bundle could not be restored; reopen with an explicit binding.", "error"); }
       return;
     }
@@ -295,7 +341,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
             switchProfile({ store: s, liveAuthPath: liveAuthPath(), env: process.env, to: saved });
             await ctx.modelRegistry.refresh();
           }
-        } else if ((process.env[DESKTOP_REQUIRES_SELECTION_ENV] && reason !== "new") || reason === "resume" || reason === "fork") {
+        } else if (ctx.sessionManager.getEntries().some((e: any) => e?.type === "custom" && (e.customType === EXPECT_ENTRY || e.customType === EXPECT_MARKER)) || (process.env[DESKTOP_REQUIRES_SELECTION_ENV] && reason !== "new") || reason === "resume" || reason === "fork") {
           selectionRequired = true;
           ctx.ui.notify(t("selectionRequired"), "warning");
         } else if (current) persistAccount(current);
@@ -305,12 +351,13 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         ctx.ui.notify(t("restoreFailed"), "error");
       }
     }
+    if (desktopPrivate() && !selectionRequired) appliedSelection = applicationSnapshot(ctx);
     statusBar.start();
     await updateStatus(ctx, s);
   });
 
   pi.on("input", async (event, ctx) => {
-    if (/^\/gentle[-:]accounts(?:\s|$)/.test(event.text)) return;
+    if (/^\/gentle[-:]accounts(?:-expect)?(?:\s|$)/.test(event.text)) return;
     if (activeBundle() && /^\/(?:login|logout)(?:\s|$)/.test(event.text)) { ctx.ui.notify("Manage logins in the individual account profile, outside a bundle.", "warning"); return { action: "handled" as const }; }
     if (selectionRequired) {
       ctx.ui.notify(t("selectionRequired"), "warning");
@@ -331,16 +378,32 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
     ctx.ui.notify("Provider not bound to this session bundle: " + (ctx.model?.provider ?? "unknown"), "error");
     return true;
   };
+  const sessionGuardBlocked = (ctx: ExtensionContext): boolean => {
+    try {
+      rememberProtected(ctx);
+      const state = guardSnapshot(ctx, context(), desktopPrivate());
+      const id = (guardSaveFailed.size || protectedSessions.size) ? ctx.sessionManager.getSessionId?.() : undefined;
+      const failed = (!id && (guardSaveFailed.size > 0 || protectedSessions.size > 0)) || (!!id && (guardSaveFailed.has(id) || (protectedSessions.has(id) && !state.expected)));
+      if (!state.expected && !failed) return false;
+      if (!failed && state.key && state.key === guardProof && !selectionRequired && appliedSelection && appliedSelection === applicationSnapshot(ctx)) return false;
+      guardProof = undefined;
+      try { ctx.ui.notify(`Session account guard: expected provider=${state.expected?.provider ?? "missing"}, account=${state.expected?.profile ?? "missing"}; observed ${state.observed}. Select the correct account and run /gentle-accounts-expect verify.`, "error"); } catch { /* still abort */ }
+    } catch {
+      guardProof = undefined;
+      try { ctx.ui.notify("Session account guard: expected or observed binding unavailable; request blocked. Restore the binding and verify.", "error"); } catch { /* still abort */ }
+    }
+    return true;
+  };
+  pi.on("model_select", () => { invalidateSessionGuard(); });
   pi.on("before_agent_start", (_event, ctx) => {
     if (selectionRequired) {
-      ctx.ui.notify(t("selectionRequired"), "error");
-      ctx.abort();
-    } else if (invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort();
+      try { ctx.ui.notify(t("selectionRequired"), "error"); } finally { ctx.abort(); }
+    } else if (sessionGuardBlocked(ctx) || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort();
   });
 
-  pi.on("agent_start", (_event, ctx) => { if (selectionRequired || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
+  pi.on("agent_start", (_event, ctx) => { if (selectionRequired || sessionGuardBlocked(ctx) || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
   // Stop before the next provider request, never abort in the response/header callback.
-  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
+  pi.on("before_provider_request", (_event, ctx) => { if (selectionRequired || sessionGuardBlocked(ctx) || invalidBundleProvider(ctx) || alertGuard(ctx)) ctx.abort(); });
 
   pi.on("agent_end", async (_event, ctx) => {
     await updateStatus(ctx, store());
@@ -364,7 +427,49 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
   });
 
   pi.on("session_shutdown", () => {
+    invalidateSessionGuard();
     statusBar.stop();
+  });
+
+  pi.registerCommand("gentle-accounts-expect", {
+    description: "Set and verify the expected provider and account for this conversation",
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/);
+      if (!desktopPrivate() || !ctx.isIdle()) return notify(ctx, "Session account guard requires an idle isolated desktop conversation.", "error");
+      if (parts[0] === "set") invalidateSessionGuard();
+      if (parts[0] === "set" && parts.length === 3) {
+        let saving = false;
+        try {
+          const sessionId = ctx.sessionManager.getSessionId();
+          const revision = randomUUID();
+          if (!sessionId) throw new Error();
+          const value = expectation(parts[1]!, parts[2]!, sessionId, revision);
+          saving = true;
+          protectedSessions.add(sessionId);
+          guardSaveFailed.add(sessionId);
+          pi.appendEntry(EXPECT_MARKER, { version: 1, sessionId, revision });
+          pi.appendEntry(EXPECT_ENTRY, value);
+          guardSaveFailed.delete(sessionId);
+          return notify(ctx, `Session account guard expects provider=${value.provider}, account=${value.profile}. Select the account and verify.`);
+        } catch { return notify(ctx, saving ? "Could not save session account expectation; requests remain blocked." : "Invalid session account expectation; existing protection requires verification.", "error"); }
+      }
+      if (parts[0] === "verify" && parts.length === 1) {
+        invalidateSessionGuard();
+        const epoch = guardEpoch;
+        try {
+          if (guardSaveFailed.has(ctx.sessionManager.getSessionId()) || selectionRequired) throw new Error();
+          rememberProtected(ctx);
+          const before = guardSnapshot(ctx, context(), desktopPrivate());
+          if (!before.expected || !before.key || !appliedSelection || appliedSelection !== applicationSnapshot(ctx)) throw new Error();
+          await ctx.modelRegistry.refresh();
+          const after = guardSnapshot(ctx, context(), desktopPrivate());
+          if (!after.key || before.key !== after.key || selectionRequired || guardEpoch !== epoch || appliedSelection !== applicationSnapshot(ctx)) throw new Error();
+          guardProof = after.key;
+          return notify(ctx, `Session account guard verified local provider=${after.expected!.provider}, account=${after.expected!.profile}.`);
+        } catch { return notify(ctx, "Session account guard verification failed; request remains blocked.", "error"); }
+      }
+      return notify(ctx, "Usage: /gentle-accounts-expect set <provider> <account> | verify", "warning");
+    },
   });
 
   const accountsCommand = {
@@ -392,6 +497,8 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
               const b = names.find(b => picked === b.name + ": OpenAI=" + b.openai + ", Anthropic=" + b.anthropic);
               if (!b) return;
               prepareBundle(s, b);
+              appliedSelection = undefined;
+              invalidateSessionGuard();
               selectionRequired = true;
               pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
               return notify(ctx, "Bundle saved. Close and reopen this conversation before sending another request.");
@@ -402,9 +509,11 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
             if (!desktopPrivate() || !ctx.isIdle()) return notify(ctx, "Bundle selection requires an idle, isolated desktop conversation.", "warning");
             if (arg === "use") {
               const b = readBundle(s, arg2); prepareBundle(s, b);
+              appliedSelection = undefined; invalidateSessionGuard();
               selectionRequired = true; pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionBundleEntry(b));
             } else {
               assertProfileReadable(s, arg2);
+              appliedSelection = undefined; invalidateSessionGuard();
               selectionRequired = true; pi.appendEntry(SESSION_ACCOUNT_ENTRY, sessionAccountEntry(arg2));
             }
             return notify(ctx, "Binding saved. Close and reopen this conversation before sending another request.");
@@ -518,7 +627,7 @@ export default function gentleProfiles(pi: ExtensionAPI, deps: ExtensionDeps = {
         if (!picked) return;
         target = picked.replace(/ \(active\)$/, "");
       }
-      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target, report: (m, t) => notify(ctx, m, t), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount });
+      await switchFlow({ ctx, store: s, liveAuthPath: liveAuthPath(), target, report: (m, t) => notify(ctx, m, t), refreshStatus: () => updateStatus(ctx, s), shared: !context().session, persistAccount, invalidateGuard: invalidateSessionGuard, applicationResult: applicationResult(ctx) });
     },
   } satisfies Parameters<ExtensionAPI["registerCommand"]>[1];
   // The desktop app (RPC) blocks extension commands that carry the `gentle:` prefix and that Gentle Shell does not declare, so the same command also lives under a plain name.
